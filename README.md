@@ -15,6 +15,8 @@ sample/            Electron 样本（被检测对象）
   preload.js       渲染进程的复制文本桥接
   vendor/          markdown-it、highlight.js（本地化，离线渲染/高亮）
 deepseek_server.py 本机代理：把 OpenAI 兼容请求转发到 DeepSeek 官方 API（SSE 流式），需自备 API key
+start.js           一键启动器：启动代理 + Electron，退出时清理
+start.command      macOS 双击入口
 detector/
   detect_windows.py   GetWindowDisplayAffinity + 扩展窗口样式 + 进程特征
   detect_macos.py     CGWindowList sharingState + 窗口层级
@@ -39,19 +41,39 @@ detector/
 
 需要 Node.js 18+ 和 Python 3.9+。
 
-```bash
-# 1. 配置 DeepSeek API key（二选一）
-export DEEPSEEK_API_KEY=sk-...
-# 或把 DEEPSEEK_API_KEY=sk-... 写进项目根目录的 .env（已在 .gitignore 中忽略）
+### 一键启动（推荐）
 
-# 2. 终端 1：启动本机 DeepSeek 代理
+先把 DeepSeek API key 写进项目根目录的 `.env`（`DEEPSEEK_API_KEY=sk-...`，已在 `.gitignore` 中忽略），
+也可以直接 `export DEEPSEEK_API_KEY=...`。然后在项目根目录执行：
+
+```bash
+cd overlay-detection-lab
+npm start
+```
+
+macOS 也可以直接双击项目根目录的 `start.command`。启动器会自动：
+
+- 检查 `.env` / key 和 Python；
+- 启动 `deepseek_server.py`（如果 8765 已有本代理会复用，端口被占用会自动换一个空闲端口）；
+- 等代理就绪后启动 Electron 悬浮窗；
+- 悬浮窗退出（`Cmd+Shift+Q`）或按 `Ctrl+C` 时，自动关闭它启动的代理；
+- `sample/node_modules` 不存在时自动执行 `npm install`。
+
+Windows 下在项目根目录执行 `npm start` 即可。
+
+### 手动分步启动（调试用）
+
+如果只想单独启动某一部分：
+
+```bash
+# 终端 1：启动本机 DeepSeek 代理
 python3 deepseek_server.py
 # 可选环境变量：
 #   DEEPSEEK_MODEL=deepseek-flash   模型，默认 deepseek-flash（支持图片输入）
 #   DEEPSEEK_THINKING=disabled      默认直接回答；enabled 开启思考模式；keep 沿用请求设置
 #   DEEPSEEK_BASE_URL=...           默认 https://api.deepseek.com
 
-# 3. 终端 2：样本
+# 终端 2：样本
 cd sample
 npm install
 npm start
@@ -71,7 +93,8 @@ curl http://127.0.0.1:8765/v1/chat/completions \
 [Chat Completions API](https://api-docs.deepseek.com/api/create-chat-completion/) 和
 [Vision 指南](https://api-docs.deepseek.com/guides/vision/)。
 
-可用 `PROMPT='...' npm start` 自定义截图后的提问，也可用 `API_URL=...` 指向其它本机代理。
+可用 `PROMPT='...' npm start` 自定义截图后的提问；设置 `API_URL=...` 指向其它本机代理时，
+一键启动器会跳过自带的代理启动步骤，直接使用该地址。
 代理日志只记录请求大小、模型、状态码、TTFB、分片数等元数据，不记录 key 或截图内容。
 
 macOS 首次截屏需要在 系统设置 → 隐私与安全性 → 录屏 中授权终端或 Electron。

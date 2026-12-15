@@ -1,0 +1,12 @@
+{
+  "name": "overlay-detection-lab",
+  "version": "0.1.0",
+  "private": true,
+  "description": "One-click launcher for the overlay detection lab (Electron sample + DeepSeek proxy)",
+  "scripts": {
+    "start": "node start.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

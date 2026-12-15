@@ -12,6 +12,8 @@
 sample/            Electron 样本（被检测对象）
   main.js          复现 6 类特征，每处都有注释
   overlay.html
+  preload.js       渲染进程的复制文本桥接
+  vendor/          markdown-it、highlight.js（本地化，离线渲染/高亮）
 deepseek_server.py 本机代理：把 OpenAI 兼容请求转发到 DeepSeek 官方 API（SSE 流式），需自备 API key
 detector/
   detect_windows.py   GetWindowDisplayAffinity + 扩展窗口样式 + 进程特征
@@ -84,6 +86,9 @@ macOS 首次截屏需要在 系统设置 → 隐私与安全性 → 录屏 中�
 
 悬浮窗高度会随回答内容自动调整（最多到当前屏幕可用高度）；内容超过屏幕高度时会自动滚到最新内容，
 用滚轮可以查看前面的内容。窗口可按住顶部“⠿ 按住拖动”区域移动。
+
+回答会按 Markdown 渲染，代码块带语法高亮，右上角有“复制”按钮；回答里的链接会用系统浏览器打开。
+渲染依赖已放在 `sample/vendor/`（markdown-it 14.1.0、highlight.js 11.11.1），无需联网即可使用。
 
 ## 检测
 

@@ -9,7 +9,10 @@
 //   Ctrl+Shift+H  显示/隐藏悬浮窗
 //   Ctrl+Shift+Q  退出
 
-const { app, BrowserWindow, globalShortcut, desktopCapturer, screen } = require('electron');
+const {
+  app, BrowserWindow, globalShortcut, desktopCapturer, screen,
+  ipcMain, clipboard, shell,
+} = require('electron');
 const fs = require('fs');
 const path = require('path');
 
@@ -33,6 +36,11 @@ let pendingHeight = 0;
 const OVERLAY_WIDTH = 560;
 const OVERLAY_TOP_GAP = 20;
 const OVERLAY_MARGIN = 20;
+
+// 渲染进程点击代码块的“复制”按钮后，由主进程写入系统剪贴板
+ipcMain.on('overlay:copy-text', (_event, text) => {
+  if (typeof text === 'string') clipboard.writeText(text);
+});
 
 function log(event, extra = {}) {
   console.log(JSON.stringify({ ts: new Date().toISOString(), pid: process.pid, event, ...extra }));
@@ -105,7 +113,11 @@ function createOverlay() {
     skipTaskbar: true,       // 不进任务栏 -> WS_EX_TOOLWINDOW
     focusable: false,        // 不抢焦点 -> WS_EX_NOACTIVATE，避免触发浏览器 blur 检测
     hasShadow: false,
-    webPreferences: { contextIsolation: true, nodeIntegration: false },
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      preload: path.join(__dirname, 'preload.js'),
+    },
   });
 
   // 核心特征 1：从屏幕采集中排除
@@ -122,6 +134,15 @@ function createOverlay() {
   applyMouseMode();
 
   win.loadFile('overlay.html');
+  // 回答里的链接用系统浏览器打开，不让悬浮窗自己跳走
+  win.webContents.on('will-navigate', (event, url) => {
+    event.preventDefault();
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
+    return { action: 'deny' };
+  });
   win.webContents.on('did-finish-load', () => setExtra(lastExtra));
   log('overlay_created', { protection: protectionOn });
 }

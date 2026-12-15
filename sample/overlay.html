@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+  html, body { margin: 0; background: transparent; overflow: hidden; }
+  .box {
+    margin: 8px; padding: 12px 14px; border-radius: 10px;
+    background: rgba(20, 20, 24, 0.72); color: #e8e8e8;
+    font: 13px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    border: 1px solid rgba(255, 180, 0, 0.6);
+    box-sizing: border-box;
+    max-height: calc(100vh - 16px);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .header {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-bottom: 6px;
+    -webkit-app-region: drag;   /* 按住标题栏拖动窗口 */
+    user-select: none;
+  }
+  .grip { color: #9a9a9a; font-size: 11px; white-space: nowrap; user-select: none; }
+  .tag { color: #ffb400; font-weight: 600; }
+  #scroller {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overflow-wrap: anywhere;
+  }
+  #scroller::-webkit-scrollbar { width: 8px; }
+  #scroller::-webkit-scrollbar-thumb {
+    background: rgba(255, 180, 0, 0.45);
+    border-radius: 4px;
+  }
+  #status { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+  <div class="box">
+    <div class="header">
+      <div class="tag">检测研究样本 · 已接入 DeepSeek</div>
+      <div class="grip" title="按住这里拖动窗口">⠿ 按住拖动</div>
+    </div>
+    <div id="scroller">
+      <div id="status">加载中…</div>
+    </div>
+  </div>
+<script>
+  let stickToBottom = true;
+  const box = document.querySelector('.box');
+  const header = document.querySelector('.header');
+  const scroller = document.getElementById('scroller');
+  // 用户手动向上滚动后，流式更新不再强制拉回底部
+  scroller.addEventListener('scroll', () => {
+    stickToBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 4;
+  });
+  window.resetScroll = () => { stickToBottom = true; };
+  window.setStatus = (lines) => {
+    const el = document.getElementById('status');
+    const prevScrollTop = scroller.scrollTop;
+    el.innerHTML = '';
+    for (const l of lines) { const d = document.createElement('div'); d.textContent = l; el.appendChild(d); }
+    scroller.scrollTop = stickToBottom ? scroller.scrollHeight : prevScrollTop;
+    const cs = getComputedStyle(box);
+    return Math.ceil(
+      parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom)
+      + parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth)
+      + parseFloat(cs.marginTop) + parseFloat(cs.marginBottom)
+      + header.offsetHeight
+      + scroller.scrollHeight
+    );
+  };
+</script>
+</body>
+</html>

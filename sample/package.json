@@ -1,0 +1,13 @@
+{
+  "name": "overlay-detection-sample",
+  "version": "0.1.0",
+  "description": "检测研究样本：复现隐形面试助手的窗口/截屏/上传行为特征，接入 DeepSeek API 返回真实回答",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "latest"
+  }
+}

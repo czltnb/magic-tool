@@ -305,17 +305,7 @@
       device.kind === 'audioinput' && pattern.test(device.label || ''));
   }
 
-  async function startVoiceCapture(match) {
-    if (voiceCapture) {
-      return { ok: true, device: voiceCapture.deviceLabel, reused: true };
-    }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error('当前环境不支持音频采集');
-    }
-    if (typeof AudioContext === 'undefined') {
-      throw new Error('当前环境不支持 AudioContext');
-    }
-
+  async function acquireInputDeviceStream(match) {
     let devices = await navigator.mediaDevices.enumerateDevices();
     let input = findAudioInput(devices, match);
     if (!input) {
@@ -338,6 +328,69 @@
         channelCount: 1,
       },
     });
+    return { stream, label: input.label || 'BlackHole' };
+  }
+
+  // Windows：Electron 主进程通过 setDisplayMediaRequestHandler 提供 audio: 'loopback'，
+  // 这里拿到的是整个系统正在播放的声音（无需安装虚拟声卡）。
+  async function acquireWindowsLoopbackStream() {
+    if (typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+      throw new Error('当前环境不支持系统音频采集');
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { width: { max: 320 }, height: { max: 180 }, frameRate: { max: 5 } },
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          suppressLocalAudioPlayback: false,
+        },
+        systemAudio: 'include',
+        selfBrowserSurface: 'exclude',
+        surfaceSwitching: 'exclude',
+      });
+    } catch (error) {
+      const name = error && error.name;
+      if (name === 'NotAllowedError' || name === 'AbortError') {
+        throw new Error('系统音频采集被取消');
+      }
+      if (name === 'NotSupportedError' || name === 'TypeError') {
+        throw new Error('当前 Electron 环境不支持系统音频回环采集');
+      }
+      throw error;
+    }
+
+    // 压低视频轨开销；必须保留视频轨，停掉它会让 loopback 音轨跟着结束。
+    for (const track of stream.getVideoTracks()) {
+      track.applyConstraints({ width: { max: 320 }, height: { max: 180 }, frameRate: { max: 5 } }).catch(() => {});
+    }
+    const audioTracks = stream.getAudioTracks();
+    if (!audioTracks.length || audioTracks.every((track) => track.readyState !== 'live')) {
+      for (const track of stream.getTracks()) {
+        try { track.stop(); } catch (_) {}
+      }
+      throw new Error('系统音频回环没有返回可用的音轨');
+    }
+    return { stream, label: 'Windows 系统音频 (loopback)' };
+  }
+
+  async function startVoiceCapture(match, platform) {
+    if (voiceCapture) {
+      return { ok: true, device: voiceCapture.deviceLabel, reused: true };
+    }
+    if (!navigator.mediaDevices) {
+      throw new Error('当前环境不支持音频采集');
+    }
+    if (typeof AudioContext === 'undefined') {
+      throw new Error('当前环境不支持 AudioContext');
+    }
+
+    const acquired = platform === 'win32'
+      ? await acquireWindowsLoopbackStream()
+      : await acquireInputDeviceStream(match);
+    const { stream, label } = acquired;
 
     const audioContext = new AudioContext({ sampleRate: 16000 });
     try {
@@ -367,19 +420,25 @@
         throw new Error('音频上下文未能启动，请检查系统音频权限');
       }
 
-      const label = input.label || 'BlackHole';
+      const cleanupEnded = () => {
+        for (const track of stream.getTracks()) {
+          try { track.removeEventListener('ended', onEnded); } catch (_) {}
+        }
+      };
       const onEnded = () => {
         if (window.overlayAPI && typeof window.overlayAPI.reportVoiceError === 'function') {
-          window.overlayAPI.reportVoiceError('系统音频输入已断开');
+          window.overlayAPI.reportVoiceError(
+            platform === 'win32' ? '系统音频采集已停止' : '系统音频输入已断开');
         }
         stopVoiceCapture().catch(() => {});
       };
-      for (const track of stream.getAudioTracks()) {
+      // Windows 的 loopback 音轨依赖视频轨，视频轨结束也要通知主进程停止监听。
+      for (const track of stream.getTracks()) {
         track.addEventListener('ended', onEnded);
       }
 
       voiceCapture = {
-        stream, audioContext, source, node, sink, input, onEnded,
+        stream, audioContext, source, node, sink, onEnded, cleanupEnded,
         deviceLabel: label,
       };
       return { ok: true, device: label };
@@ -396,6 +455,7 @@
     const capture = voiceCapture;
     voiceCapture = null;
     if (!capture) return { ok: true };
+    try { capture.cleanupEnded && capture.cleanupEnded(); } catch (_) {}
     try { capture.node.port.onmessage = null; } catch (_) {}
     try {
       capture.source.disconnect();

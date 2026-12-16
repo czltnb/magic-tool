@@ -1,7 +1,9 @@
 // 检测研究样本 —— 复现"隐形面试助手"类工具的可观测行为特征。
 // 截图发往本机代理 (deepseek_server.py)，由代理转发到 DeepSeek 官方 API，
 // 请求格式为 OpenAI 兼容的 chat completions，流式返回真实模型回答。
-// 实时语音：BlackHole 系统音频 → Qwen Realtime ASR (WebSocket) → DeepSeek 文本回答。
+// 实时语音：系统音频 → Qwen Realtime ASR (WebSocket) → DeepSeek 文本回答。
+//   macOS   : BlackHole 等虚拟输入设备
+//   Windows : Electron loopback 系统音频（无需虚拟声卡）
 //
 // 快捷键（Windows/Linux 用 Ctrl，macOS 用 Cmd）：
 //   Ctrl+Shift+S      截屏 -> 存到 samples/ -> POST 到本机代理 -> 流式渲染 DeepSeek 回答
@@ -323,12 +325,16 @@ async function startVoiceListening() {
     voiceAudioSeen = false;
     setVoiceUi({ listening: true, text: '', error: '' });
     const result = await win.webContents.executeJavaScript(
-      `window.startVoiceCapture(${JSON.stringify(AUDIO_INPUT_MATCH)})`,
+      `window.startVoiceCapture(${JSON.stringify(AUDIO_INPUT_MATCH)}, ${JSON.stringify(process.platform)})`,
       true,
     );
     if (!result || !result.ok) throw new Error((result && result.error) || '启动音频采集失败');
     voiceListening = true;
-    log('voice_started', { device: result.device || '', match: AUDIO_INPUT_MATCH });
+    log('voice_started', {
+      platform: process.platform,
+      device: result.device || '',
+      match: process.platform === 'win32' ? 'loopback' : AUDIO_INPUT_MATCH,
+    });
     connectAsr().catch((error) => {
       log('asr_connect_failed', { error: error.message });
     });
@@ -382,6 +388,26 @@ function registerGlobalShortcut(accelerator, handler) {
   if (!globalShortcut.register(accelerator, handler)) {
     log('shortcut_register_failed', { accelerator });
   }
+}
+
+// Windows：让渲染进程的 getDisplayMedia 直接拿到主屏画面 + 系统回环音频。
+// Electron 文档说明 audio: 'loopback' 目前仅 Windows 支持；macOS 仍走 BlackHole 输入设备。
+function setupWindowsLoopbackCapture() {
+  if (process.platform !== 'win32') return;
+  session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => {
+    desktopCapturer.getSources({ types: ['screen'] }).then((sources) => {
+      if (!sources.length) {
+        callback({});
+        return;
+      }
+      const primary = screen.getPrimaryDisplay();
+      const source = sources.find((item) => String(item.display_id) === String(primary.id)) || sources[0];
+      callback({ video: source, audio: 'loopback' });
+    }).catch((error) => {
+      log('display_media_handler_error', { error: error.message });
+      callback({});
+    });
+  });
 }
 
 // ---------- 问题/回答队列 ----------
@@ -511,9 +537,13 @@ function createOverlay() {
 
   const ses = session.defaultSession;
   ses.setPermissionRequestHandler((webContents, permission, callback) => {
-    callback(permission === 'media' && !!win && webContents === win.webContents);
+    const allowedPermission = permission === 'media'
+      || (process.platform === 'win32' && permission === 'display-capture');
+    callback(allowedPermission && !!win && webContents === win.webContents);
   });
-  ses.setPermissionCheckHandler((_webContents, permission) => permission === 'media');
+  ses.setPermissionCheckHandler((_webContents, permission) => {
+    return permission === 'media' || (process.platform === 'win32' && permission === 'display-capture');
+  });
 
   // 核心特征 1：从屏幕采集中排除
   //   Windows -> SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)
@@ -583,6 +613,7 @@ async function captureAndUpload() {
 }
 
 app.whenReady().then(() => {
+  setupWindowsLoopbackCapture();
   createOverlay();
 
   // 核心特征 6：全局快捷键（RegisterHotKey / Carbon hotkey），不经过前台窗口

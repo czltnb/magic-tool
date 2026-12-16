@@ -15,6 +15,7 @@ sample/            Electron 样本（被检测对象）
   overlay.html
   preload.js       渲染进程的复制文本桥接
   qwen-asr.js      Qwen Realtime ASR WebSocket 客户端
+  voice-buffer.js  合并相邻 ASR final，等真正说完再提问
   pcm-worklet.js   16k PCM 采集 AudioWorklet
   env.js           读取项目根目录 .env
   vendor/          markdown-it、highlight.js（本地化，离线渲染/高亮）
@@ -51,7 +52,8 @@ detector/
 
 先把 DeepSeek API key 写进项目根目录的 `.env`（`DEEPSEEK_API_KEY=sk-...`，已在 `.gitignore` 中忽略），
 也可以直接 `export DEEPSEEK_API_KEY=...`。如果要使用实时语音，还需要在同一文件中加入
-`DASHSCOPE_API_KEY=...`（阿里云百炼），并配置 BlackHole（见下文“实时语音”）。然后在项目根目录执行：
+`DASHSCOPE_API_KEY=...`（阿里云百炼）。macOS 还需要配置 BlackHole，Windows 无需额外声卡（见下文“实时语音”）。
+然后在项目根目录执行：
 
 ```bash
 cd overlay-detection-lab
@@ -66,15 +68,19 @@ macOS 也可以直接双击项目根目录的 `start.command`。启动器会自�
 - 悬浮窗退出（`Cmd+Shift+Q`）或按 `Ctrl+C` 时，自动关闭它启动的代理；
 - `sample/node_modules` 缺少依赖时自动执行 `npm install`。
 
-Windows 下在项目根目录执行 `npm start` 即可；实时语音目前只适配 macOS。
+Windows 下在项目根目录执行 `npm start` 即可（需要 Windows 10 2004 及以上版本才能使用系统音频 loopback）。
 
-### 实时语音（Qwen，macOS）
+### 实时语音（Qwen，macOS / Windows）
 
-实时语音链路只采集系统音频（不采集麦克风）：
+实时语音链路只采集系统音频（不采集麦克风）。两个平台的采集方式不同：
+
+- **macOS**：通过 BlackHole 虚拟输入设备采集系统声音；
+- **Windows**：通过 Electron 自带的系统音频 loopback 采集，不需要安装虚拟声卡。
 
 ```text
 腾讯会议 / Zoom / 飞书的声音
-   → BlackHole 2ch（系统输出侧虚拟设备）
+   → macOS: BlackHole 2ch（系统输出侧虚拟设备）
+   → Windows: Electron loopback（默认输出设备的系统声音）
    → 悬浮窗渲染进程采集 16k PCM
    → Qwen Realtime ASR（WebSocket，partial/final）
    → DeepSeek（纯文本问答）
@@ -90,7 +96,7 @@ Windows 下在项目根目录执行 `npm start` 即可；实时语音目前只�
 DASHSCOPE_API_KEY=sk-...
 ```
 
-3. 安装并配置 BlackHole：
+3. **仅 macOS**：安装并配置 BlackHole：
 
 ```bash
 brew install blackhole-2ch
@@ -100,17 +106,21 @@ brew install blackhole-2ch
    主设备选耳机/扬声器，并给 `BlackHole 2ch` 勾选“漂移校正”。再打开 系统设置 → 声音 → 输出，
    选择这个多输出设备；在会议软件中扬声器保持“系统默认”，麦克风仍然用真实麦克风。
 
+**Windows 不需要这一步**：直接使用默认输出设备的系统声音。如果会议软件把声音输出到别的设备，
+请把那个设备设为系统默认输出或调整会议软件输出，这样 loopback 才能采集到对方声音。
+
 使用：
 
 - `Ctrl+Shift+Space`（macOS 为 `Cmd+Shift+Space`）开始或停止监听。
-- 第一次开始监听会请求麦克风权限：这里使用的是 BlackHole 虚拟输入设备，不会打开内置麦克风。
+- macOS 第一次开始监听会请求麦克风权限：这里使用的是 BlackHole 虚拟输入设备，不会打开内置麦克风。
+- Windows 开始监听时由 Electron 的 display-media handler 直接返回主屏 + `audio: 'loopback'`，不会弹出屏幕选择框。
 - 说话过程中输入块实时显示 Qwen 的转写文本。Qwen 可能在句中停顿处提前断句，所以程序会暂存并合并相邻的 final；
   默认在最后一段 final 后约 1.5 秒没有新语音，才把完整问题一次性发给 DeepSeek。
 - 如果对方又开始说话，会继续合并，不会在问题没问完时提前提交。
 - 回答生成期间仍继续监听，新问题会排队，当前回答结束后再处理。
 - Qwen 识别使用阿里云百炼账号，音频会上传到阿里云；只有最终文本会发给 DeepSeek。
-- 当前实时语音只适配 macOS；Windows 需要另外实现系统音频回环采集。
 - BlackHole 会收到多输出设备上的所有声音，不只是会议声音；开始监听前建议关闭提示音、音乐等其他声音。
+- Windows loopback 采集的是当前默认输出设备的系统声音，同样包括其他应用的声音。
 
 可选配置（写在 `.env`）：
 
@@ -120,7 +130,7 @@ QWEN_ASR_URL=wss://dashscope.aliyuncs.com/api-ws/v1/realtime
 ASR_LANGUAGE=zh
 ASR_SILENCE_MS=400
 VOICE_MERGE_MS=1500      # 最后一段 final 后，再等多久没有新语音才提交；太大变慢，太小仍可能拆题
-AUDIO_INPUT_MATCH=blackhole
+AUDIO_INPUT_MATCH=blackhole   # 仅 macOS 使用；Windows 固定用 loopback
 # 也可以为语音提问单独设置提示词
 VOICE_PROMPT=以下是面试官语音识别得到的文字，请直接回答其中的问题。
 ```
@@ -205,5 +215,6 @@ python3 detector/detect_macos.py
 
 - 检测需要在候选人机器上运行，纯网页面试拿不到这些信息。
 - 第二台设备（手机拍屏）无法被本机检测发现。
-- 实时语音当前只支持 macOS + BlackHole 的系统音频路由，不支持麦克风输入或 Windows。
+- 实时语音支持 macOS（BlackHole）和 Windows（Electron loopback）的系统音频，不支持麦克风输入；Linux 暂未适配。
+- Windows 的 loopback 采集本身没有在本仓库的开发机上实测，需要 Windows 10 2004+ 并实际验证。
 - 内核级或驱动级的隐藏手段不在本样本范围内。

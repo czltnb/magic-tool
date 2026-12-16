@@ -118,8 +118,10 @@ function findPython() {
 }
 
 function ensureSampleDependencies() {
-  const electronDir = path.join(SAMPLE_DIR, 'node_modules', 'electron');
-  if (fs.existsSync(electronDir)) return;
+  const required = ['electron', 'ws'];
+  if (required.every((name) => fs.existsSync(path.join(SAMPLE_DIR, 'node_modules', name)))) {
+    return;
+  }
   log('sample 依赖未安装，正在执行 npm install ...');
   const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
   const result = spawnSync(npm, ['install'], {

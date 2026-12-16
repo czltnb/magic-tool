@@ -1,20 +1,26 @@
 // 检测研究样本 —— 复现"隐形面试助手"类工具的可观测行为特征。
 // 截图发往本机代理 (deepseek_server.py)，由代理转发到 DeepSeek 官方 API，
 // 请求格式为 OpenAI 兼容的 chat completions，流式返回真实模型回答。
+// 实时语音：BlackHole 系统音频 → Qwen Realtime ASR (WebSocket) → DeepSeek 文本回答。
 //
 // 快捷键（Windows/Linux 用 Ctrl，macOS 用 Cmd）：
-//   Ctrl+Shift+S  截屏 -> 存到 samples/ -> POST 到本机代理 -> 流式渲染 DeepSeek 回答
-//   Ctrl+Shift+P  切换"防录屏"开关（A/B 对比用）
-//   Ctrl+Shift+T  切换鼠标穿透（默认关闭穿透：可滚轮滚动、选中复制、按住顶部拖动；再按一次恢复穿透）
-//   Ctrl+Shift+H  显示/隐藏悬浮窗
-//   Ctrl+Shift+Q  退出
+//   Ctrl+Shift+S      截屏 -> 存到 samples/ -> POST 到本机代理 -> 流式渲染 DeepSeek 回答
+//   Ctrl+Shift+Space  开关实时语音监听（只采集系统音频，不采集麦克风）
+//   Ctrl+Shift+P      切换"防录屏"开关（A/B 对比用）
+//   Ctrl+Shift+T      切换鼠标穿透（默认关闭穿透：可滚轮滚动、选中复制、按住顶部拖动；再按一次恢复穿透）
+//   Ctrl+Shift+H      显示/隐藏悬浮窗
+//   Ctrl+Shift+Q      退出
 
 const {
   app, BrowserWindow, globalShortcut, desktopCapturer, screen,
-  ipcMain, clipboard, shell,
+  ipcMain, clipboard, shell, session, systemPreferences,
 } = require('electron');
 const fs = require('fs');
 const path = require('path');
+const { loadEnv } = require('./env');
+const QwenRealtimeASR = require('./qwen-asr');
+
+loadEnv(path.join(__dirname, '..', '.env'));
 
 const API_URL = process.env.API_URL || 'http://127.0.0.1:8765/v1/chat/completions';
 // DeepSeek API key 由本机代理持有；样本只允许连本机，避免 key 进入渲染进程或直接外发截图
@@ -24,6 +30,12 @@ if (!['127.0.0.1', 'localhost'].includes(new URL(API_URL).hostname)) {
 }
 const MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-flash';
 const PROMPT = process.env.PROMPT || '请直接解答这张屏幕截图中出现的题目或问题。如果是编程题，请给出解题思路和完整代码；如果是选择题或问答题，请给出答案和简要理由。不要复述或概括截图内容；如果截图中确实没有题目或问题，再用中文简要概括截图内容。';
+const VOICE_PROMPT = process.env.VOICE_PROMPT || '以下是面试官语音识别得到的文字，可能有错别字或口语表达。请直接回答其中的问题；如果是编程题，请给出思路和完整代码；其他问题给出简洁、准确的答案。不要复述问题。';
+const DASHSCOPE_API_KEY = (process.env.DASHSCOPE_API_KEY || '').trim();
+const QWEN_ASR_MODEL = process.env.QWEN_ASR_MODEL || 'qwen3-asr-flash-realtime';
+const ASR_LANGUAGE = process.env.ASR_LANGUAGE || 'zh';
+const ASR_SILENCE_MS = Number(process.env.ASR_SILENCE_MS) > 0 ? Number(process.env.ASR_SILENCE_MS) : 400;
+const AUDIO_INPUT_MATCH = process.env.AUDIO_INPUT_MATCH || 'blackhole';
 const SAMPLES_DIR = path.join(__dirname, 'samples');
 
 let win = null;
@@ -37,9 +49,57 @@ const OVERLAY_WIDTH = 560;
 const OVERLAY_TOP_GAP = 20;
 const OVERLAY_MARGIN = 20;
 
+// 实时语音状态
+let voiceState = { listening: false, text: '', error: '' };
+let voiceListening = false;
+let voiceBusyStarting = false;
+let voiceRenderTimer = null;
+let asrClient = null;
+let asrConnectPromise = null;
+let asrReconnectTimer = null;
+let asrReconnectAttempts = 0;
+let asrFatal = false;
+let appQuitting = false;
+let lastVoiceFinal = '';
+let lastVoiceFinalAt = 0;
+let voiceAudioSeen = false;
+
+// 所有截图/语音问题按顺序排队回答，避免同时流式输出互相覆盖
+const answerQueue = [];
+let answerBusy = false;
+
 // 渲染进程点击代码块的“复制”按钮后，由主进程写入系统剪贴板
 ipcMain.on('overlay:copy-text', (_event, text) => {
   if (typeof text === 'string') clipboard.writeText(text);
+});
+
+// 渲染进程的麦克风/BlackHole 采集产生 PCM 后，转发给 Qwen WebSocket
+ipcMain.on('overlay:audio-chunk', (event, data) => {
+  if (!win || win.isDestroyed() || event.sender !== win.webContents) return;
+  if (!voiceListening && !voiceBusyStarting) return;
+  if (!data) return;
+  try {
+    let buffer;
+    if (Buffer.isBuffer(data)) buffer = data;
+    else if (data instanceof ArrayBuffer) buffer = Buffer.from(data);
+    else buffer = Buffer.from(data.buffer, data.byteOffset || 0, data.byteLength);
+    if (!buffer.length) return;
+    if (!voiceAudioSeen && voiceListening) {
+      voiceAudioSeen = true;
+      log('voice_audio_started', { bytes: buffer.length });
+    }
+    getAsrClient().appendPcm(buffer);
+  } catch (error) {
+    log('audio_chunk_error', { error: error.message });
+  }
+});
+
+ipcMain.on('overlay:voice-error', (event, message) => {
+  if (!win || win.isDestroyed() || event.sender !== win.webContents) return;
+  const text = String(message || '语音输入出错');
+  log('voice_capture_error', { error: text });
+  voiceListening = false;
+  setVoiceUi({ listening: false, error: text });
 });
 
 function log(event, extra = {}) {
@@ -99,6 +159,336 @@ function resetScroll() {
   win.webContents.executeJavaScript('window.resetScroll && window.resetScroll()').catch(() => {});
 }
 
+// ---------- 实时语音 UI ----------
+
+function renderVoiceState() {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.executeJavaScript(`window.setVoice(${JSON.stringify(voiceState)})`)
+    .then((height) => {
+      if (typeof height === 'number') scheduleResize(height);
+    })
+    .catch(() => {});
+}
+
+function setVoiceUi(patch, immediate = true) {
+  voiceState = { ...voiceState, ...patch };
+  if (!immediate) {
+    if (!voiceRenderTimer) {
+      voiceRenderTimer = setTimeout(() => {
+        voiceRenderTimer = null;
+        renderVoiceState();
+      }, 80);
+    }
+    return;
+  }
+  if (voiceRenderTimer) {
+    clearTimeout(voiceRenderTimer);
+    voiceRenderTimer = null;
+  }
+  renderVoiceState();
+}
+
+// ---------- Qwen Realtime ASR ----------
+
+function buildQwenUrl() {
+  const raw = process.env.QWEN_ASR_URL || 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime';
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('QWEN_ASR_URL 不是合法的 WebSocket 地址');
+  }
+  if (!url.searchParams.has('model')) url.searchParams.set('model', QWEN_ASR_MODEL);
+  return url.toString();
+}
+
+function scheduleAsrReconnect() {
+  if (asrReconnectTimer || appQuitting || !voiceListening || asrFatal) return;
+  if (asrReconnectAttempts >= 6) {
+    setVoiceUi({ error: '语音识别连接失败，请停止后重试' }, false);
+    return;
+  }
+  asrReconnectAttempts += 1;
+  const delay = Math.min(10000, 1000 * asrReconnectAttempts);
+  log('asr_reconnect_scheduled', { attempt: asrReconnectAttempts, delay_ms: delay });
+  asrReconnectTimer = setTimeout(() => {
+    asrReconnectTimer = null;
+    if (appQuitting || !voiceListening) return;
+    connectAsr().catch((error) => {
+      log('asr_reconnect_failed', { error: error.message });
+    });
+  }, delay);
+  asrReconnectTimer.unref?.();
+}
+
+function getAsrClient() {
+  if (!asrClient) {
+    if (!DASHSCOPE_API_KEY) {
+      throw new Error('未配置 DASHSCOPE_API_KEY，请在项目根目录 .env 中添加');
+    }
+    asrClient = new QwenRealtimeASR({
+      apiKey: DASHSCOPE_API_KEY,
+      url: buildQwenUrl(),
+      language: ASR_LANGUAGE,
+      silenceMs: ASR_SILENCE_MS,
+    });
+    asrClient.on('partial', (text) => setVoiceUi({ text, error: '' }, false));
+    asrClient.on('final', (text) => handleAsrFinal(text));
+    asrClient.on('ready', () => {
+      asrReconnectAttempts = 0;
+      asrFatal = false;
+      log('asr_ready', { model: QWEN_ASR_MODEL, language: ASR_LANGUAGE });
+      if (voiceState.error) setVoiceUi({ error: '' });
+    });
+    asrClient.on('error', (error) => {
+      const message = error && error.message ? error.message : String(error);
+      log('asr_error', { error: message });
+      if (/401|403|unauthor|forbidden/i.test(message)) asrFatal = true;
+      setVoiceUi({ error: message });
+    });
+    asrClient.on('close', ({ code, reason }) => {
+      log('asr_closed', { code, reason });
+      if (appQuitting || !voiceListening) return;
+      if (asrFatal) {
+        setVoiceUi({ error: '语音识别连接失败，请停止后重试' }, false);
+        return;
+      }
+      setVoiceUi({ error: '语音识别连接断开，正在重连…' }, false);
+      scheduleAsrReconnect();
+    });
+  }
+  return asrClient;
+}
+
+function connectAsr() {
+  const client = getAsrClient();
+  if (client.ready) return Promise.resolve();
+  if (!asrConnectPromise) {
+    asrConnectPromise = client.connect().finally(() => {
+      asrConnectPromise = null;
+    });
+  }
+  return asrConnectPromise;
+}
+
+function normalizeTranscript(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim();
+}
+
+const FILLER_TRANSCRIPT = /^(?:嗯+|啊+|呃+|额+|哦+|噢+|好的|好|行|ok|okay)[\s。.,，!！?？]*$/i;
+
+function isUsefulTranscript(text) {
+  if (!text) return false;
+  if (!/[A-Za-z0-9\u3400-\u9fff]/.test(text)) return false;
+  if (FILLER_TRANSCRIPT.test(text)) return false;
+  return true;
+}
+
+function handleAsrFinal(rawText) {
+  const text = normalizeTranscript(rawText);
+  if (!isUsefulTranscript(text)) {
+    log('asr_final_ignored', { chars: text.length });
+    return;
+  }
+  const now = Date.now();
+  if (text === lastVoiceFinal && now - lastVoiceFinalAt < 1500) {
+    log('asr_final_duplicate', { chars: text.length });
+    return;
+  }
+  lastVoiceFinal = text;
+  lastVoiceFinalAt = now;
+  setVoiceUi({ text, error: '' });
+  log('asr_final', { chars: text.length });
+  enqueueAnswer({
+    source: 'voice',
+    messages: [{
+      role: 'user',
+      content: [{ type: 'text', text: `${VOICE_PROMPT}\n\n${text}` }],
+    }],
+    pending: '思考中…',
+    emptyText: (status) => `语音问题未返回回答 [${status}]`,
+    logFields: { transcript_chars: text.length },
+  });
+}
+
+async function startVoiceListening() {
+  if (voiceListening || voiceBusyStarting) return;
+  voiceBusyStarting = true;
+  try {
+    if (!win || win.isDestroyed()) throw new Error('悬浮窗尚未就绪');
+    if (!DASHSCOPE_API_KEY) {
+      throw new Error('未配置 DASHSCOPE_API_KEY，请在项目根目录 .env 中添加');
+    }
+    getAsrClient();
+    if (process.platform === 'darwin') {
+      const allowed = await systemPreferences.askForMediaAccess('microphone');
+      if (!allowed) {
+        throw new Error('麦克风权限被拒绝：请到 系统设置 → 隐私与安全性 → 麦克风 中允许 Electron');
+      }
+    }
+    asrFatal = false;
+    asrReconnectAttempts = 0;
+    lastVoiceFinal = '';
+    lastVoiceFinalAt = 0;
+    voiceAudioSeen = false;
+    setVoiceUi({ listening: true, text: '', error: '' });
+    const result = await win.webContents.executeJavaScript(
+      `window.startVoiceCapture(${JSON.stringify(AUDIO_INPUT_MATCH)})`,
+      true,
+    );
+    if (!result || !result.ok) throw new Error((result && result.error) || '启动音频采集失败');
+    voiceListening = true;
+    log('voice_started', { device: result.device || '', match: AUDIO_INPUT_MATCH });
+    connectAsr().catch((error) => {
+      log('asr_connect_failed', { error: error.message });
+    });
+  } catch (error) {
+    log('voice_start_error', { error: error.message });
+    voiceListening = false;
+    voiceBusyStarting = false;
+    if (asrClient) asrClient.clearAudio();
+    try {
+      await win.webContents.executeJavaScript('window.stopVoiceCapture && window.stopVoiceCapture()');
+    } catch {}
+    if (asrReconnectTimer) {
+      clearTimeout(asrReconnectTimer);
+      asrReconnectTimer = null;
+    }
+    setVoiceUi({ listening: false, error: error.message });
+  } finally {
+    voiceBusyStarting = false;
+  }
+}
+
+async function stopVoiceListening() {
+  if (voiceBusyStarting || !voiceListening) return;
+  voiceListening = false;
+  if (asrReconnectTimer) {
+    clearTimeout(asrReconnectTimer);
+    asrReconnectTimer = null;
+  }
+  setVoiceUi({ listening: false });
+  try {
+    await win.webContents.executeJavaScript('window.stopVoiceCapture && window.stopVoiceCapture()');
+  } catch (error) {
+    log('voice_stop_error', { error: error.message });
+  }
+  if (asrClient && asrClient.ready) {
+    // 补一段静音，让服务端 VAD 把最后一句收尾，但保持 WebSocket 连接供下次秒开
+    asrClient.appendPcm(Buffer.alloc(16000 * 2 * 0.8));
+  }
+  log('voice_stopped');
+}
+
+function toggleVoiceListening() {
+  if (voiceBusyStarting) return;
+  if (voiceListening) stopVoiceListening();
+  else startVoiceListening();
+}
+
+// ---------- 问题/回答队列 ----------
+
+function enqueueAnswer(item) {
+  if (!item.enqueuedAt) item.enqueuedAt = Date.now();
+  answerQueue.push(item);
+  processAnswerQueue();
+}
+
+async function processAnswerQueue() {
+  if (answerBusy) return;
+  answerBusy = true;
+  try {
+    while (answerQueue.length > 0) {
+      const item = answerQueue.shift();
+      try {
+        await runAnswer(item);
+      } catch (error) {
+        log('answer_error', { source: item.source || 'unknown', error: error.message });
+      }
+    }
+  } finally {
+    answerBusy = false;
+  }
+}
+
+async function runAnswer(item) {
+  const body = JSON.stringify({ model: MODEL, stream: true, messages: item.messages });
+  const t0 = Date.now();
+  let status = 'n/a', ttfb = null, chunks = 0, text = '';
+  resetScroll();
+  setExtra(item.pending || '思考中…');
+  try {
+    const res = await fetch(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sample': 'overlay-detection-lab' },
+      body,
+    });
+    status = res.status;
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      let detail = errBody.slice(0, 300);
+      try {
+        const err = JSON.parse(errBody);
+        detail = err.error?.message || err.message || detail;
+      } catch {}
+      throw new Error(`HTTP ${res.status}: ${detail}`);
+    }
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      // 非流式兜底
+      const data = await res.json();
+      if (ttfb === null) ttfb = Date.now() - t0;
+      chunks = 1;
+      text = data?.choices?.[0]?.message?.content || '';
+      setExtra(text || `响应无内容: ${JSON.stringify(data).slice(0, 300)}`);
+    } else {
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (ttfb === null) ttfb = Date.now() - t0;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop();
+        for (const line of lines) {
+          if (!line.startsWith('data:')) continue;
+          const data = line.slice(5).trimStart();
+          if (data === '[DONE]') continue;
+          try {
+            const delta = JSON.parse(data).choices?.[0]?.delta || {};
+            text += delta.content || '';
+            chunks++;
+          } catch {}
+        }
+        setExtra(text || '思考中…'); // 特征 7：悬浮窗随流式分片高频刷新
+      }
+    }
+  } catch (e) {
+    status = `error: ${e.message}`;
+  }
+  log('upload', {
+    url: API_URL,
+    bytes: body.length,
+    status,
+    ttfb_ms: ttfb,
+    ms: Date.now() - t0,
+    chunks,
+    source: item.source || 'unknown',
+    queue_ms: Date.now() - item.enqueuedAt,
+    ...(item.logFields || {}),
+  });
+  if (!text) {
+    const fallback = typeof item.emptyText === 'function'
+      ? item.emptyText(status)
+      : (item.emptyText || `请求未返回内容 [${status}]`);
+    setExtra(fallback);
+  }
+}
+
+// ---------- 窗口与截图 ----------
+
 function createOverlay() {
   const work = screen.getPrimaryDisplay().workArea;
 
@@ -117,8 +507,15 @@ function createOverlay() {
       contextIsolation: true,
       nodeIntegration: false,
       preload: path.join(__dirname, 'preload.js'),
+      backgroundThrottling: false,
     },
   });
+
+  const ses = session.defaultSession;
+  ses.setPermissionRequestHandler((webContents, permission, callback) => {
+    callback(permission === 'media' && !!win && webContents === win.webContents);
+  });
+  ses.setPermissionCheckHandler((_webContents, permission) => permission === 'media');
 
   // 核心特征 1：从屏幕采集中排除
   //   Windows -> SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)
@@ -143,7 +540,10 @@ function createOverlay() {
     if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
     return { action: 'deny' };
   });
-  win.webContents.on('did-finish-load', () => setExtra(lastExtra));
+  win.webContents.on('did-finish-load', () => {
+    setExtra(lastExtra);
+    renderVoiceState();
+  });
   log('overlay_created', { protection: protectionOn });
 }
 
@@ -165,9 +565,8 @@ async function captureAndUpload() {
     log('screenshot', { file, bytes: png.length });
 
     // 核心特征 5：截屏后立即外发大体积图片（发往本机代理，由代理转发大模型 API），并流式接收响应
-    const body = JSON.stringify({
-      model: MODEL,
-      stream: true,
+    enqueueAnswer({
+      source: 'screenshot',
       messages: [{
         role: 'user',
         content: [
@@ -175,64 +574,10 @@ async function captureAndUpload() {
           { type: 'image_url', image_url: { url: `data:image/png;base64,${png.toString('base64')}` } },
         ],
       }],
+      pending: '正在分析截图…',
+      emptyText: (status) => `截屏 ${png.length} 字节 -> ${API_URL} [${status}]`,
+      logFields: { image_bytes: png.length },
     });
-    const t0 = Date.now();
-    let status = 'n/a', ttfb = null, chunks = 0, text = '';
-    resetScroll();
-    setExtra('正在分析截图…');
-    try {
-      const res = await fetch(API_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Sample': 'overlay-detection-lab' },
-        body,
-      });
-      status = res.status;
-      if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        let detail = errBody.slice(0, 300);
-        try {
-          const err = JSON.parse(errBody);
-          detail = err.error?.message || err.message || detail;
-        } catch {}
-        throw new Error(`HTTP ${res.status}: ${detail}`);
-      }
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      if (contentType.includes('application/json')) {
-        // 非流式兜底
-        const data = await res.json();
-        if (ttfb === null) ttfb = Date.now() - t0;
-        chunks = 1;
-        text = data?.choices?.[0]?.message?.content || '';
-        setExtra(text || `响应无内容: ${JSON.stringify(data).slice(0, 300)}`);
-      } else {
-        const reader = res.body.getReader();
-        const dec = new TextDecoder();
-        let buf = '';
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (ttfb === null) ttfb = Date.now() - t0;
-          buf += dec.decode(value, { stream: true });
-          const lines = buf.split('\n');
-          buf = lines.pop();
-          for (const line of lines) {
-            if (!line.startsWith('data:')) continue;
-            const data = line.slice(5).trimStart();
-            if (data === '[DONE]') continue;
-            try {
-              const delta = JSON.parse(data).choices?.[0]?.delta || {};
-              text += delta.content || '';
-              chunks++;
-            } catch {}
-          }
-          setExtra(text || '思考中…'); // 特征 7：悬浮窗随流式分片高频刷新
-        }
-      }
-    } catch (e) {
-      status = `error: ${e.message}`;
-    }
-    log('upload', { url: API_URL, bytes: body.length, status, ttfb_ms: ttfb, ms: Date.now() - t0, chunks });
-    if (!text) setExtra(`截屏 ${png.length} 字节 -> ${API_URL} [${status}]`);
   } catch (e) {
     log('capture_error', { error: e.message });
     setExtra(`截屏失败: ${e.message}`);
@@ -244,6 +589,7 @@ app.whenReady().then(() => {
 
   // 核心特征 6：全局快捷键（RegisterHotKey / Carbon hotkey），不经过前台窗口
   globalShortcut.register('CommandOrControl+Shift+S', captureAndUpload);
+  globalShortcut.register('CommandOrControl+Shift+Space', toggleVoiceListening);
   globalShortcut.register('CommandOrControl+Shift+P', () => {
     protectionOn = !protectionOn;
     win.setContentProtection(protectionOn);
@@ -265,4 +611,17 @@ app.whenReady().then(() => {
   if (process.platform === 'darwin' && app.dock) app.dock.hide(); // macOS 不显示 Dock 图标
 });
 
-app.on('will-quit', () => globalShortcut.unregisterAll());
+app.on('before-quit', () => {
+  appQuitting = true;
+});
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
+  if (resizeTimer) clearTimeout(resizeTimer);
+  if (voiceRenderTimer) clearTimeout(voiceRenderTimer);
+  if (asrReconnectTimer) clearTimeout(asrReconnectTimer);
+  if (asrClient) {
+    asrClient.close();
+    asrClient = null;
+  }
+});

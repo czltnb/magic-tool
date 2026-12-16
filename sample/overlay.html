@@ -49,6 +49,7 @@
   .voice-dot.idle { background: #8a8a8a; box-shadow: none; animation: none; }
   .voice-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 76px; overflow-y: auto; }
   .voice-text:empty::before { content: '等待对方说话…'; color: #7f9bb3; }
+  .voice-block.idle .voice-text:empty::before { content: '按 Cmd/Ctrl+Shift+Space 开始实时监听'; color: #7f9bb3; }
   @keyframes voice-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
   #scroller {
     flex: 1 1 auto;
@@ -144,10 +145,10 @@
       <div class="tag">检测研究样本 · DeepSeek + Qwen 实时语音</div>
       <div class="grip" title="按住这里拖动窗口">⠿ 按住拖动</div>
     </div>
-    <div id="voiceBlock" class="voice-block" hidden>
+    <div id="voiceBlock" class="voice-block idle">
       <div class="voice-head">
         <span id="voiceDot" class="voice-dot idle"></span>
-        <span id="voiceLabel">语音已停止</span>
+        <span id="voiceLabel">实时语音</span>
       </div>
       <div id="voiceText" class="voice-text"></div>
     </div>
@@ -260,10 +261,10 @@
     const text = typeof safe.text === 'string' ? safe.text : '';
     const error = typeof safe.error === 'string' ? safe.error : '';
     const listening = Boolean(safe.listening);
-    const visible = Boolean(listening || error || text);
-    voiceBlock.hidden = !visible;
+    const idle = !listening && !error && !text;
+    voiceBlock.classList.toggle('idle', idle);
     voiceDot.classList.toggle('idle', !listening);
-    voiceLabel.textContent = error ? '语音识别错误' : listening ? '正在听…' : '语音已停止';
+    voiceLabel.textContent = error ? '语音识别错误' : listening ? '正在听…' : (idle ? '实时语音' : '语音已停止');
     voiceText.textContent = error || text;
     voiceText.scrollTop = voiceText.scrollHeight;
     scrollAnswer(prevScrollTop);

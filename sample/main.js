@@ -386,6 +386,12 @@ function toggleVoiceListening() {
   else startVoiceListening();
 }
 
+function registerGlobalShortcut(accelerator, handler) {
+  if (!globalShortcut.register(accelerator, handler)) {
+    log('shortcut_register_failed', { accelerator });
+  }
+}
+
 // ---------- 问题/回答队列 ----------
 
 function enqueueAnswer(item) {
@@ -588,25 +594,25 @@ app.whenReady().then(() => {
   createOverlay();
 
   // 核心特征 6：全局快捷键（RegisterHotKey / Carbon hotkey），不经过前台窗口
-  globalShortcut.register('CommandOrControl+Shift+S', captureAndUpload);
-  globalShortcut.register('CommandOrControl+Shift+Space', toggleVoiceListening);
-  globalShortcut.register('CommandOrControl+Shift+P', () => {
+  registerGlobalShortcut('CommandOrControl+Shift+S', captureAndUpload);
+  registerGlobalShortcut('CommandOrControl+Shift+Space', toggleVoiceListening);
+  registerGlobalShortcut('CommandOrControl+Shift+P', () => {
     protectionOn = !protectionOn;
     win.setContentProtection(protectionOn);
     log('protection_toggled', { protection: protectionOn });
     setExtra(lastExtra);
   });
-  globalShortcut.register('CommandOrControl+Shift+T', () => {
+  registerGlobalShortcut('CommandOrControl+Shift+T', () => {
     interactive = !interactive;
     applyMouseMode();
     log('interactive_toggled', { interactive });
     setExtra(lastExtra);
   });
-  globalShortcut.register('CommandOrControl+Shift+H', () => {
+  registerGlobalShortcut('CommandOrControl+Shift+H', () => {
     if (win.isVisible()) win.hide(); else win.showInactive();
     log('visibility_toggled', { visible: win.isVisible() });
   });
-  globalShortcut.register('CommandOrControl+Shift+Q', () => app.quit());
+  registerGlobalShortcut('CommandOrControl+Shift+Q', () => app.quit());
 
   if (process.platform === 'darwin' && app.dock) app.dock.hide(); // macOS 不显示 Dock 图标
 });

@@ -42,7 +42,8 @@ detector/
 > 为方便滚动查看回答，样本默认关闭鼠标穿透；按 `Ctrl+Shift+T`（macOS 为 `Cmd+Shift+T`）开启穿透后，
 > 窗口恢复为特征 3 的鼠标穿透状态，可用于检测/对比实验。
 
-> 实时语音：通过 BlackHole 采集系统音频 → Qwen Realtime ASR → DeepSeek 回答；只采集对方声音，不采集麦克风。
+> 实时语音：采集系统音频（macOS 通过 BlackHole，Windows 通过 Electron loopback） → Qwen Realtime ASR → DeepSeek 回答；
+> 只采集对方声音，不采集麦克风。
 
 ## 运行
 
@@ -172,8 +173,8 @@ curl http://127.0.0.1:8765/v1/chat/completions \
 代理日志只记录请求大小、模型、状态码、TTFB、分片数等元数据，不记录 key 或截图内容。
 
 macOS 首次截屏需要在 系统设置 → 隐私与安全性 → 录屏 中授权终端或 Electron。
-首次使用实时语音时，需要在 系统设置 → 隐私与安全性 → 麦克风 中允许 Electron
-（BlackHole 作为虚拟输入设备也需要麦克风权限）。
+macOS 首次使用实时语音时，需要在 系统设置 → 隐私与安全性 → 麦克风 中允许 Electron
+（BlackHole 作为虚拟输入设备也需要麦克风权限）；Windows 使用 loopback，不需要这个权限。
 
 快捷键（macOS 用 Cmd）：
 

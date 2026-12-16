@@ -19,6 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const { loadEnv } = require('./env');
 const QwenRealtimeASR = require('./qwen-asr');
+const { VoiceQuestionBuffer } = require('./voice-buffer');
 
 loadEnv(path.join(__dirname, '..', '.env'));
 
@@ -35,6 +36,9 @@ const DASHSCOPE_API_KEY = (process.env.DASHSCOPE_API_KEY || '').trim();
 const QWEN_ASR_MODEL = process.env.QWEN_ASR_MODEL || 'qwen3-asr-flash-realtime';
 const ASR_LANGUAGE = process.env.ASR_LANGUAGE || 'zh';
 const ASR_SILENCE_MS = Number(process.env.ASR_SILENCE_MS) > 0 ? Number(process.env.ASR_SILENCE_MS) : 400;
+const VOICE_MERGE_MS = Number.isFinite(Number(process.env.VOICE_MERGE_MS)) && Number(process.env.VOICE_MERGE_MS) >= 0
+  ? Number(process.env.VOICE_MERGE_MS)
+  : 1500;
 const AUDIO_INPUT_MATCH = process.env.AUDIO_INPUT_MATCH || 'blackhole';
 const SAMPLES_DIR = path.join(__dirname, 'samples');
 
@@ -60,9 +64,8 @@ let asrReconnectTimer = null;
 let asrReconnectAttempts = 0;
 let asrFatal = false;
 let appQuitting = false;
-let lastVoiceFinal = '';
-let lastVoiceFinalAt = 0;
 let voiceAudioSeen = false;
+let voiceBuffer = null;
 
 // 所有截图/语音问题按顺序排队回答，避免同时流式输出互相覆盖
 const answerQueue = [];
@@ -232,8 +235,12 @@ function getAsrClient() {
       language: ASR_LANGUAGE,
       silenceMs: ASR_SILENCE_MS,
     });
-    asrClient.on('partial', (text) => setVoiceUi({ text, error: '' }, false));
-    asrClient.on('final', (text) => handleAsrFinal(text));
+    asrClient.on('partial', (text) => getVoiceBuffer().onPartial(text));
+    asrClient.on('final', (text) => {
+      const accepted = getVoiceBuffer().onFinal(text);
+      log(accepted ? 'asr_final' : 'asr_final_ignored', { chars: String(text || '').length });
+    });
+    asrClient.on('speech-start', () => getVoiceBuffer().onSpeechStart());
     asrClient.on('ready', () => {
       asrReconnectAttempts = 0;
       asrFatal = false;
@@ -271,44 +278,28 @@ function connectAsr() {
   return asrConnectPromise;
 }
 
-function normalizeTranscript(text) {
-  return String(text || '').replace(/\s+/g, ' ').trim();
-}
-
-const FILLER_TRANSCRIPT = /^(?:嗯+|啊+|呃+|额+|哦+|噢+|好的|好|行|ok|okay)[\s。.,，!！?？]*$/i;
-
-function isUsefulTranscript(text) {
-  if (!text) return false;
-  if (!/[A-Za-z0-9\u3400-\u9fff]/.test(text)) return false;
-  if (FILLER_TRANSCRIPT.test(text)) return false;
-  return true;
-}
-
-function handleAsrFinal(rawText) {
-  const text = normalizeTranscript(rawText);
-  if (!isUsefulTranscript(text)) {
-    log('asr_final_ignored', { chars: text.length });
-    return;
+function getVoiceBuffer() {
+  if (!voiceBuffer) {
+    voiceBuffer = new VoiceQuestionBuffer({
+      mergeMs: VOICE_MERGE_MS,
+      onDisplay: (text) => setVoiceUi({ text, error: '' }, false),
+      onQuestion: (text) => {
+        setVoiceUi({ text, error: '' });
+        log('asr_question', { chars: text.length });
+        enqueueAnswer({
+          source: 'voice',
+          messages: [{
+            role: 'user',
+            content: [{ type: 'text', text: `${VOICE_PROMPT}\n\n${text}` }],
+          }],
+          pending: '思考中…',
+          emptyText: (status) => `语音问题未返回回答 [${status}]`,
+          logFields: { transcript_chars: text.length },
+        });
+      },
+    });
   }
-  const now = Date.now();
-  if (text === lastVoiceFinal && now - lastVoiceFinalAt < 1500) {
-    log('asr_final_duplicate', { chars: text.length });
-    return;
-  }
-  lastVoiceFinal = text;
-  lastVoiceFinalAt = now;
-  setVoiceUi({ text, error: '' });
-  log('asr_final', { chars: text.length });
-  enqueueAnswer({
-    source: 'voice',
-    messages: [{
-      role: 'user',
-      content: [{ type: 'text', text: `${VOICE_PROMPT}\n\n${text}` }],
-    }],
-    pending: '思考中…',
-    emptyText: (status) => `语音问题未返回回答 [${status}]`,
-    logFields: { transcript_chars: text.length },
-  });
+  return voiceBuffer;
 }
 
 async function startVoiceListening() {
@@ -328,8 +319,7 @@ async function startVoiceListening() {
     }
     asrFatal = false;
     asrReconnectAttempts = 0;
-    lastVoiceFinal = '';
-    lastVoiceFinalAt = 0;
+    getVoiceBuffer().reset();
     voiceAudioSeen = false;
     setVoiceUi({ listening: true, text: '', error: '' });
     const result = await win.webContents.executeJavaScript(
@@ -347,6 +337,7 @@ async function startVoiceListening() {
     voiceListening = false;
     voiceBusyStarting = false;
     if (asrClient) asrClient.clearAudio();
+    if (voiceBuffer) voiceBuffer.reset();
     try {
       await win.webContents.executeJavaScript('window.stopVoiceCapture && window.stopVoiceCapture()');
     } catch {}
@@ -377,6 +368,7 @@ async function stopVoiceListening() {
     // 补一段静音，让服务端 VAD 把最后一句收尾，但保持 WebSocket 连接供下次秒开
     asrClient.appendPcm(Buffer.alloc(16000 * 2 * 0.8));
   }
+  getVoiceBuffer().schedule();
   log('voice_stopped');
 }
 
@@ -629,5 +621,9 @@ app.on('will-quit', () => {
   if (asrClient) {
     asrClient.close();
     asrClient = null;
+  }
+  if (voiceBuffer) {
+    voiceBuffer.dispose();
+    voiceBuffer = null;
   }
 });

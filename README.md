@@ -104,7 +104,9 @@ brew install blackhole-2ch
 
 - `Ctrl+Shift+Space`（macOS 为 `Cmd+Shift+Space`）开始或停止监听。
 - 第一次开始监听会请求麦克风权限：这里使用的是 BlackHole 虚拟输入设备，不会打开内置麦克风。
-- 说话过程中输入块实时显示 Qwen 的转写文本；服务端 VAD 断句后自动把最终文本作为问题发给 DeepSeek。
+- 说话过程中输入块实时显示 Qwen 的转写文本。Qwen 可能在句中停顿处提前断句，所以程序会暂存并合并相邻的 final；
+  默认在最后一段 final 后约 1.5 秒没有新语音，才把完整问题一次性发给 DeepSeek。
+- 如果对方又开始说话，会继续合并，不会在问题没问完时提前提交。
 - 回答生成期间仍继续监听，新问题会排队，当前回答结束后再处理。
 - Qwen 识别使用阿里云百炼账号，音频会上传到阿里云；只有最终文本会发给 DeepSeek。
 - 当前实时语音只适配 macOS；Windows 需要另外实现系统音频回环采集。
@@ -117,6 +119,7 @@ QWEN_ASR_MODEL=qwen3-asr-flash-realtime
 QWEN_ASR_URL=wss://dashscope.aliyuncs.com/api-ws/v1/realtime
 ASR_LANGUAGE=zh
 ASR_SILENCE_MS=400
+VOICE_MERGE_MS=1500      # 最后一段 final 后，再等多久没有新语音才提交；太大变慢，太小仍可能拆题
 AUDIO_INPUT_MATCH=blackhole
 # 也可以为语音提问单独设置提示词
 VOICE_PROMPT=以下是面试官语音识别得到的文字，请直接回答其中的问题。

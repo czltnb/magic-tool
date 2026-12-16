@@ -151,6 +151,12 @@ class QwenRealtimeASR extends EventEmitter {
       case 'session.finished':
         this.emit('finished');
         break;
+      case 'input_audio_buffer.speech_started':
+        this.emit('speech-start', message);
+        break;
+      case 'input_audio_buffer.speech_stopped':
+        this.emit('speech-stop', message);
+        break;
       case 'session.created':
       case 'session.updated':
         this.emit('session', message);

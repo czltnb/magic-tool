@@ -4,7 +4,10 @@
   "private": true,
   "description": "One-click launcher for the overlay detection lab (Electron sample + DeepSeek proxy)",
   "scripts": {
-    "start": "node start.js"
+    "start": "node start.js",
+    "resume:import": "node resume-kb.js import",
+    "resume:query": "node resume-kb.js query",
+    "resume:stats": "node resume-kb.js stats"
   },
   "engines": {
     "node": ">=18"

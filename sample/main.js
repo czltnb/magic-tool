@@ -22,6 +22,7 @@ const path = require('path');
 const { loadEnv } = require('./env');
 const QwenRealtimeASR = require('./qwen-asr');
 const { VoiceQuestionBuffer } = require('./voice-buffer');
+const { hasResumeIndex, searchResume, expandResumeQuery } = require(path.join(__dirname, '..', 'resume-kb'));
 
 loadEnv(path.join(__dirname, '..', '.env'));
 
@@ -42,6 +43,7 @@ const VOICE_MERGE_MS = Number.isFinite(Number(process.env.VOICE_MERGE_MS)) && Nu
   ? Number(process.env.VOICE_MERGE_MS)
   : 1500;
 const AUDIO_INPUT_MATCH = process.env.AUDIO_INPUT_MATCH || 'blackhole';
+const PROJECT_DEEP_DIVE_HOTKEY = process.platform === 'darwin' ? 'Cmd+Shift+D' : 'Ctrl+Shift+D';
 const SAMPLES_DIR = path.join(__dirname, 'samples');
 
 let win = null;
@@ -72,6 +74,7 @@ let voiceBuffer = null;
 // 所有截图/语音问题按顺序排队回答，避免同时流式输出互相覆盖
 const answerQueue = [];
 let answerBusy = false;
+let projectDeepDiveMode = false;
 
 // 渲染进程点击代码块的“复制”按钮后，由主进程写入系统剪贴板
 ipcMain.on('overlay:copy-text', (_event, text) => {
@@ -116,6 +119,8 @@ function statusLines(extra) {
     `防录屏 (content protection): ${protectionOn ? 'ON' : 'OFF'}`,
     `PID: ${process.pid}`,
     `鼠标穿透: ${interactive ? 'OFF（可滚动/复制 · Cmd/Ctrl+Shift+T 切换）' : 'ON（Cmd/Ctrl+Shift+T 切换）'}`,
+    `简历知识库: ${hasResumeIndex() ? '已加载（本地检索）' : '未导入'}`,
+    `项目深挖模式: ${projectDeepDiveMode ? 'ON' : `OFF（${PROJECT_DEEP_DIVE_HOTKEY} 切换）`}`,
     extra || '等待快捷键…',
   ];
 }
@@ -162,6 +167,28 @@ function applyMouseMode() {
 function resetScroll() {
   if (!win || win.isDestroyed()) return;
   win.webContents.executeJavaScript('window.resetScroll && window.resetScroll()').catch(() => {});
+}
+
+function focusResumeInput() {
+  if (!win || win.isDestroyed()) return;
+  if (!win.isVisible()) win.showInactive();
+  if (typeof win.setFocusable === 'function') win.setFocusable(true);
+  win.focus();
+  win.webContents.executeJavaScript('window.focusResumeInput && window.focusResumeInput()').catch(() => {});
+}
+
+function setResumeQuestion(text) {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.executeJavaScript(
+    `window.setResumeQuestion && window.setResumeQuestion(${JSON.stringify(String(text || ''))})`,
+  ).catch(() => {});
+}
+
+function toggleProjectDeepDive() {
+  projectDeepDiveMode = !projectDeepDiveMode;
+  const state = projectDeepDiveMode ? '已开启' : '已关闭';
+  setExtra(`项目深挖模式${state}。下一条语音问题将${projectDeepDiveMode ? '结合简历事实和主流游戏实现展开回答' : '按简历事实进行简洁回答'}`);
+  log('project_deep_dive_toggled', { enabled: projectDeepDiveMode });
 }
 
 // ---------- 实时语音 UI ----------
@@ -280,6 +307,54 @@ function connectAsr() {
   return asrConnectPromise;
 }
 
+function formatResumeContext(results) {
+  if (!results.length) return '没有检索到与问题直接相关的简历片段。请说明资料不足，不要自行补造经历。';
+  return results.map((item, index) => `【简历片段 ${index + 1}｜相关度 ${item.score.toFixed(3)}】\n${item.text}`).join('\n\n');
+}
+
+function buildResumeAnswerRequest(question, mode = 'answer') {
+  const text = String(question || '').trim();
+  if (!text) throw new Error('问题不能为空');
+  if (!hasResumeIndex()) {
+    return {
+      mode: 'fallback',
+      results: [],
+      messages: [{
+        role: 'user',
+        content: [{ type: 'text', text: `${VOICE_PROMPT}\n\n${text}` }],
+      }],
+    };
+  }
+
+  const results = searchResume(expandResumeQuery(text), 8);
+  const task = mode === 'deep_dive'
+    ? `请作为游戏客户端开发面试教练，围绕简历中的实习经历和项目经历进行项目深挖。
+回答分成四部分：
+1. 面试可直接说的版本。先用简洁、自然的第一人称回答。
+2. 技术细节展开。可以结合 Unreal Engine 5、Unity、Roblox 等业界常见实现方式，解释输入、角色移动、动画状态机、攻击判定、碰撞检测、伤害结算、敌人 AI、相机、音频或工具链的典型流程。
+3. 简历事实边界。明确哪些内容是简历直接写明的事实，哪些内容属于根据技术栈推导出的行业常见实现参考。行业常见实现要使用“常见做法”“可以这样设计”“如果项目采用这一方案”等表述，不能写成用户已经做过。
+4. 面试前需要确认。对于简历没有写明的团队人数、具体模块、数值、性能指标、代码结构或上线结果，列出需要用户确认的事项。实习团队人数和具体职责没有证据时不要猜数字。
+保持技术解释具体，优先给出适合当前游戏客户端岗位的主流方案。`
+    : mode === 'polish'
+      ? '请基于简历事实，帮我包装成更清晰、有说服力的表达。可以优化结构、措辞和重点，但不要虚构公司、职责、技术、业绩、数字或项目结果。建议补充但简历没有提供的信息请标记为“待补充”。'
+      : '请基于简历事实回答问题。回答要准确、具体、适合面试场景。简历没有提供的信息要明确说明资料不足，不要猜测。';
+
+  const system = `你是一个严谨的简历教练。${task}
+
+以下内容来自本地简历知识库，仅作为事实依据：
+${formatResumeContext(results)}
+
+回答原则：先使用检索到的简历事实。项目深挖模式可以补充行业常见实现参考，但必须明确标注推导内容，不能替用户确认未提供的经历。`;
+  return {
+    mode,
+    results,
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: text },
+    ],
+  };
+}
+
 function getVoiceBuffer() {
   if (!voiceBuffer) {
     voiceBuffer = new VoiceQuestionBuffer({
@@ -287,16 +362,22 @@ function getVoiceBuffer() {
       onDisplay: (text) => setVoiceUi({ text, error: '' }, false),
       onQuestion: (text) => {
         setVoiceUi({ text, error: '' });
-        log('asr_question', { chars: text.length });
+        setResumeQuestion(text);
+        const mode = projectDeepDiveMode ? 'deep_dive' : 'answer';
+        let request;
+        try {
+          request = buildResumeAnswerRequest(text, mode);
+        } catch (error) {
+          setExtra(`语音问题处理失败: ${error.message}`);
+          return;
+        }
+        log('asr_question', { chars: text.length, mode, resume_matches: request.results.length });
         enqueueAnswer({
           source: 'voice',
-          messages: [{
-            role: 'user',
-            content: [{ type: 'text', text: `${VOICE_PROMPT}\n\n${text}` }],
-          }],
-          pending: '思考中…',
+          messages: request.messages,
+          pending: mode === 'deep_dive' ? '正在进行项目深挖…' : '正在基于简历生成回答…',
           emptyText: (status) => `语音问题未返回回答 [${status}]`,
-          logFields: { transcript_chars: text.length },
+          logFields: { transcript_chars: text.length, resume_matches: request.results.length, answer_mode: mode },
         });
       },
     });
@@ -383,6 +464,30 @@ function toggleVoiceListening() {
   if (voiceListening) stopVoiceListening();
   else startVoiceListening();
 }
+
+ipcMain.handle('resume:ask', async (_event, payload) => {
+  const question = String(payload?.question || '').trim();
+  const mode = ['answer', 'polish', 'deep_dive'].includes(payload?.mode) ? payload.mode : 'answer';
+  if (!question) return { ok: false, error: '请输入简历问题' };
+  if (!hasResumeIndex()) {
+    return { ok: false, error: '尚未导入简历，请先运行 npm run resume:import -- "简历文件路径"' };
+  }
+
+  try {
+    const request = buildResumeAnswerRequest(question, mode);
+    enqueueAnswer({
+      source: 'resume-coach',
+      messages: request.messages,
+      pending: mode === 'deep_dive' ? '正在进行项目深挖…' : mode === 'polish' ? '正在包装简历表达…' : '正在基于简历生成回答…',
+      emptyText: (status) => `简历教练未返回回答 [${status}]`,
+      logFields: { question_chars: question.length, resume_matches: request.results.length, answer_mode: mode },
+    });
+    return { ok: true, matches: request.results.length };
+  } catch (error) {
+    setExtra(`简历教练失败: ${error.message}`);
+    return { ok: false, error: error.message || String(error) };
+  }
+});
 
 function registerGlobalShortcut(accelerator, handler) {
   if (!globalShortcut.register(accelerator, handler)) {
@@ -619,6 +724,8 @@ app.whenReady().then(() => {
   // 核心特征 6：全局快捷键（RegisterHotKey / Carbon hotkey），不经过前台窗口
   registerGlobalShortcut('CommandOrControl+Shift+S', captureAndUpload);
   registerGlobalShortcut('CommandOrControl+Shift+Space', toggleVoiceListening);
+  registerGlobalShortcut('CommandOrControl+Shift+D', toggleProjectDeepDive);
+  registerGlobalShortcut('CommandOrControl+Shift+R', focusResumeInput);
   registerGlobalShortcut('CommandOrControl+Shift+P', () => {
     protectionOn = !protectionOn;
     win.setContentProtection(protectionOn);

@@ -51,6 +51,29 @@
   .voice-text:empty::before { content: '等待对方说话…'; color: #7f9bb3; }
   .voice-block.idle .voice-text:empty::before { content: '按 Cmd/Ctrl+Shift+Space 开始实时监听'; color: #7f9bb3; }
   @keyframes voice-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+  .resume-panel {
+    flex: 0 0 auto;
+    margin: 0 0 8px;
+    padding: 8px 10px;
+    border: 1px solid rgba(255, 180, 0, 0.32);
+    border-radius: 8px;
+    background: rgba(40, 35, 20, 0.42);
+  }
+  .resume-panel-head { color: #ffd36a; font-size: 11px; margin-bottom: 5px; }
+  #resumeQuestion {
+    display: block; width: 100%; min-height: 42px; max-height: 90px; resize: vertical;
+    box-sizing: border-box; padding: 6px 8px; border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(0, 0, 0, 0.26);
+    color: #f0f0f0; font: 12px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  #resumeQuestion:focus { outline: 1px solid rgba(255, 180, 0, 0.7); }
+  .resume-buttons { display: flex; gap: 6px; margin-top: 6px; }
+  .resume-buttons button {
+    padding: 4px 8px; border-radius: 5px; border: 1px solid rgba(255, 180, 0, 0.4);
+    background: rgba(255, 180, 0, 0.12); color: #ffe4a3; cursor: pointer; font-size: 11px;
+  }
+  .resume-buttons button:hover { background: rgba(255, 180, 0, 0.24); }
+  .resume-buttons button:disabled { opacity: 0.55; cursor: wait; }
   #scroller {
     flex: 1 1 auto;
     min-height: 0;
@@ -142,7 +165,7 @@
 <body>
   <div class="box">
     <div class="header">
-      <div class="tag">检测研究样本 · DeepSeek + Qwen 实时语音</div>
+      <div class="tag">检测研究样本 · DeepSeek + Qwen 实时语音 + 简历知识库</div>
       <div class="grip" title="按住这里拖动窗口">⠿ 按住拖动</div>
     </div>
     <div id="voiceBlock" class="voice-block idle">
@@ -151,6 +174,15 @@
         <span id="voiceLabel">实时语音</span>
       </div>
       <div id="voiceText" class="voice-text"></div>
+    </div>
+    <div class="resume-panel">
+      <div class="resume-panel-head">简历教练 · 手动问答 / 项目深挖（Ctrl/Cmd+Shift+R 聚焦，Ctrl/Cmd+Shift+D 切换语音深挖）</div>
+      <textarea id="resumeQuestion" placeholder="例如：角色移动是怎么实现的？"></textarea>
+      <div class="resume-buttons">
+        <button type="button" data-resume-mode="answer">基于简历回答</button>
+        <button type="button" data-resume-mode="deep_dive">项目深挖</button>
+        <button type="button" data-resume-mode="polish">包装表达</button>
+      </div>
     </div>
     <div id="scroller">
       <div id="status">加载中…</div>
@@ -164,6 +196,8 @@
   const header = document.querySelector('.header');
   const scroller = document.getElementById('scroller');
   const voiceBlock = document.getElementById('voiceBlock');
+  const resumePanel = document.querySelector('.resume-panel');
+  const resumeQuestion = document.getElementById('resumeQuestion');
   const voiceLabel = document.getElementById('voiceLabel');
   const voiceText = document.getElementById('voiceText');
   const voiceDot = document.getElementById('voiceDot');
@@ -190,6 +224,47 @@
     stickToBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 4;
   });
   window.resetScroll = () => { stickToBottom = true; };
+  window.focusResumeInput = () => {
+    resumeQuestion.focus();
+    resumeQuestion.select();
+  };
+  window.setResumeQuestion = (text) => {
+    resumeQuestion.value = typeof text === 'string' ? text : '';
+    resumeQuestion.setSelectionRange(resumeQuestion.value.length, resumeQuestion.value.length);
+  };
+
+  async function askResume(mode) {
+    const question = resumeQuestion.value.trim();
+    if (!question) return { ok: false, error: '请输入简历问题，或先完成语音识别' };
+    if (!window.overlayAPI || typeof window.overlayAPI.askResume !== 'function') {
+      return { ok: false, error: '简历教练接口尚未加载完成' };
+    }
+    const buttons = document.querySelectorAll('[data-resume-mode]');
+    buttons.forEach((button) => { button.disabled = true; });
+    try {
+      const result = await window.overlayAPI.askResume(question, mode);
+      if (!result || !result.ok) {
+        window.setStatus(['简历教练', result?.error || '请求失败']);
+      }
+      return result;
+    } catch (error) {
+      window.setStatus(['简历教练', error.message || String(error)]);
+      return { ok: false, error: error.message || String(error) };
+    } finally {
+      buttons.forEach((button) => { button.disabled = false; });
+    }
+  }
+
+  window.submitResumeMode = (mode) => askResume(mode);
+  document.querySelectorAll('[data-resume-mode]').forEach((button) => {
+    button.addEventListener('click', () => askResume(button.dataset.resumeMode));
+  });
+  resumeQuestion.addEventListener('keydown', (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      event.preventDefault();
+      askResume('answer');
+    }
+  });
 
   function renderAnswer(text) {
     const container = document.createElement('div');
@@ -229,6 +304,11 @@
       const vs = getComputedStyle(voiceBlock);
       height += voiceBlock.offsetHeight
         + parseFloat(vs.marginTop) + parseFloat(vs.marginBottom);
+    }
+    if (!resumePanel.hidden) {
+      const rs = getComputedStyle(resumePanel);
+      height += resumePanel.offsetHeight
+        + parseFloat(rs.marginTop) + parseFloat(rs.marginBottom);
     }
     return Math.ceil(height);
   }

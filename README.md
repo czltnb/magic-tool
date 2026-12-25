@@ -13,7 +13,7 @@
 sample/            Electron 样本（被检测对象）
   main.js          复现 6 类特征，每处都有注释
   overlay.html
-  preload.js       渲染进程的复制文本桥接
+  preload.js       渲染进程的复制文本、简历问答和语音桥接
   qwen-asr.js      Qwen Realtime ASR WebSocket 客户端
   voice-buffer.js  合并相邻 ASR final，等真正说完再提问
   pcm-worklet.js   16k PCM 采集 AudioWorklet
@@ -180,6 +180,8 @@ macOS 首次使用实时语音时，需要在 系统设置 → 隐私与安全�
 
 - `Ctrl+Shift+S` 截屏 -> 本机代理 -> DeepSeek，悬浮窗流式显示真实回答
 - `Ctrl+Shift+Space` 开始/停止实时语音监听：系统音频 → Qwen Realtime ASR -> DeepSeek
+- `Ctrl+Shift+D` 开关项目深挖模式，开启后语音问题会结合简历事实和主流游戏实现展开回答
+- `Ctrl+Shift+R` 聚焦简历教练输入框
 - `Ctrl+Shift+P` 切换防录屏开关（用于 A/B 对比）
 - `Ctrl+Shift+T` 切换鼠标穿透：默认关闭穿透，可直接用滚轮滑动回答、选中复制、按住顶部标签栏拖动窗口；再按一次恢复穿透（用于检测实验的 A/B 对比）
 - `Ctrl+Shift+H` 显示/隐藏
@@ -190,6 +192,32 @@ macOS 首次使用实时语音时，需要在 系统设置 → 隐私与安全�
 
 回答会按 Markdown 渲染，代码块带语法高亮，右上角有“复制”按钮；回答里的链接会用系统浏览器打开。
 渲染依赖已放在 `sample/vendor/`（markdown-it 14.1.0、highlight.js 11.11.1），无需联网即可使用。
+
+## 简历知识库与项目深挖
+
+项目根目录现在包含本地简历知识库。导入过程使用 TF-IDF 稀疏向量和余弦相似度，原始 PDF 不会被修改，索引保存在 `data/resume-kb.json`。手机号和邮箱会在建立索引前隐藏。
+
+首次导入或更换简历时，在项目根目录执行：
+
+```bash
+npm run resume:import -- "C:\Users\你的用户名\Documents\resume.pdf"
+npm run resume:stats
+npm run resume:query -- "角色移动怎么实现"
+```
+
+支持 PDF、TXT、Markdown、JSON 和 HTML。PDF 解析需要 Python，并安装 `pdfplumber` 或 `pypdf`：
+
+```bash
+python -m pip install pdfplumber pypdf
+```
+
+悬浮窗中新增了简历教练面板，可以手动选择“基于简历回答”“项目深挖”或“包装表达”。项目深挖会把简历事实、行业常见技术方案和需要确认的信息分开，适合练习回答角色移动、攻击判定、动画状态机、敌人 AI、相机和音频等问题。
+
+语音链路沿用当前项目的系统音频方案。Windows 使用 Electron loopback，macOS 使用 BlackHole。语音识别完成后会自动提交给 DeepSeek。默认按简历事实生成回答，按 `Ctrl+Shift+D`，macOS 使用 `Cmd+Shift+D`，可以开关项目深挖模式。开启后，下一条语音问题会自动检索简历内容，并补充带有事实边界说明的主流实现参考。
+
+```text
+系统音频 → Qwen Realtime ASR → 本地简历检索 → DeepSeek → 悬浮窗回答
+```
 
 ## 检测
 
